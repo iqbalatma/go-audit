@@ -24,6 +24,7 @@ Attach actor & request info to `context.Context` once, in your HTTP middleware �
 
 ```go
 r := chi.NewRouter() // or any net/http-compatible router
+r.Use(middleware.RealIP) // only behind a proxy you control — see "Client IP" below
 r.Use(audit.Middleware)
 
 // actor still needs your own auth middleware, chained after:
@@ -45,7 +46,9 @@ gin's `*gin.Context` isn't an `http.Handler`, so `Middleware` doesn't plug in di
 ```go
 func AuditMiddleware() gin.HandlerFunc {
     return func(c *gin.Context) {
-        ctx := audit.WithRequestInfo(c.Request.Context(), audit.RequestInfoFromHTTP(c.Request))
+        info := audit.RequestInfoFromHTTP(c.Request)
+        info.IPAddress = c.ClientIP() // behind a proxy — see "Client IP" below
+        ctx := audit.WithRequestInfo(c.Request.Context(), info)
         if user := getAuthUser(c); user != nil {
             ctx = audit.WithActor(ctx, audit.Actor{Table: "users", ID: user.ID, Name: user.Name})
         }
@@ -55,6 +58,7 @@ func AuditMiddleware() gin.HandlerFunc {
 }
 
 r := gin.Default()
+r.SetTrustedProxies([]string{"10.0.0.0/8"}) // your proxy's address; gin trusts everyone by default
 r.Use(AuditMiddleware())
 ```
 
@@ -65,7 +69,9 @@ Same pattern, echo just exposes the request via `c.Request()` instead of a struc
 ```go
 func AuditMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
     return func(c echo.Context) error {
-        ctx := audit.WithRequestInfo(c.Request().Context(), audit.RequestInfoFromHTTP(c.Request()))
+        info := audit.RequestInfoFromHTTP(c.Request())
+        info.IPAddress = c.RealIP() // behind a proxy — see "Client IP" below
+        ctx := audit.WithRequestInfo(c.Request().Context(), info)
         if user := getAuthUser(c); user != nil {
             ctx = audit.WithActor(ctx, audit.Actor{Table: "users", ID: user.ID, Name: user.Name})
         }
@@ -75,6 +81,7 @@ func AuditMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 }
 
 e := echo.New()
+e.IPExtractor = echo.ExtractIPFromXFFHeader() // trusts private ranges by default
 e.Use(AuditMiddleware)
 ```
 
@@ -110,6 +117,28 @@ audit.Init(ctx, "CREATE_PRODUCT", "create product").
 ```
 
 `Execute(ctx)` runs the save in a goroutine and does not block.
+
+How before/after are compared:
+
+- Both sides go through a JSON round-trip first, so the same data compares equal whatever Go type holds it — a struct field and a map value, `int` and `float64`, `time.Time` and its string. Numbers come out as `json.Number`, which keeps int64 values past 2^53 exact and marshals back to a plain JSON number.
+- The JSON field names (`json:"..."` tags) are the keys. A field tagged `json:"-"` is invisible to the diff.
+- A changed nested object or array is stored whole, not diffed inside.
+- `AddSingleTrail` with nothing changed, and `AddRelationalTrail` with both sides equal, add no trail. An audit with no trails is not saved at all.
+- `AddRelationalTrail` compares in order: the same set in a different order counts as a change. Sort both sides first if order means nothing.
+
+### Client IP
+
+`RequestInfoFromHTTP` records the TCP peer (`RemoteAddr`) and **never** reads `X-Forwarded-For` or `X-Real-IP`. Any client can send those headers, so trusting them unconditionally lets a caller put whatever IP it likes into the audit — the one field meant to say where a change came from.
+
+Not behind a proxy: nothing to do, `RemoteAddr` is the client.
+
+Behind a reverse proxy (nginx, a load balancer, Cloudflare): `RemoteAddr` is the proxy, so every audit shows the same IP. Let your framework pick the real client IP, because only it knows which proxies to trust:
+
+| Framework | Do this | And configure |
+|---|---|---|
+| gin | `info.IPAddress = c.ClientIP()` | `r.SetTrustedProxies(...)` — gin trusts **every** proxy by default, which is as spoofable as reading the header yourself |
+| echo | `info.IPAddress = c.RealIP()` | `e.IPExtractor = echo.ExtractIPFromXFFHeader(...)` |
+| chi / net/http | `r.Use(middleware.RealIP)` before `audit.Middleware` | only when every request really comes through your proxy — `RealIP` trusts the header unconditionally |
 
 ## Auditing inside a transaction — `AfterCommit`
 
@@ -424,7 +453,7 @@ audit.Configure(auditpkg.NewGormStorer(db), "MyApp")
 
 ## Known limitations (deliberate, see code comments for upgrade path)
 
-- Diff skips nested array/object fields — only scalar field changes are tracked per trail.
+- A changed nested object/array is stored whole, not diffed field by field inside.
 - No automatic request-body capture (unlike laravel-audit's `user_request` column) — pass what you need via `Additional`.
 - No GIN index on the `jsonb` columns — add one (`CREATE INDEX ... USING gin (tag)`) only if you actually query by field *inside* tag/additional/before/after, not preemptively.
 - `created_at` uses a plain B-tree index — fine at normal volume. If this table grows into the hundreds of millions of append-only rows, switch it to a BRIN index (`USING brin`) — much smaller and just as fast for a naturally time-ordered table, or partition by month.

@@ -3,12 +3,18 @@ package audit
 import (
 	"net"
 	"net/http"
-	"strings"
 )
 
 // RequestInfoFromHTTP extracts RequestInfo from a stdlib *http.Request.
 // Reusable from any framework that exposes the underlying *http.Request
 // (gin: c.Request, echo: c.Request()).
+//
+// IPAddress is the TCP peer (RemoteAddr), never X-Forwarded-For / X-Real-IP:
+// any client can send those headers, so trusting them unconditionally lets
+// a caller write whatever IP it likes into the audit. Behind a reverse proxy
+// the peer is the proxy — overwrite IPAddress with your framework's
+// trusted-proxy-aware value (gin c.ClientIP(), echo c.RealIP()), or rewrite
+// RemoteAddr first (chi middleware.RealIP).
 func RequestInfoFromHTTP(r *http.Request) RequestInfo {
 	return RequestInfo{
 		IPAddress: clientIP(r),
@@ -19,12 +25,6 @@ func RequestInfoFromHTTP(r *http.Request) RequestInfo {
 }
 
 func clientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		return strings.TrimSpace(strings.Split(ip, ",")[0])
-	}
-	if ip := r.Header.Get("X-Real-IP"); ip != "" {
-		return ip
-	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

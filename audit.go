@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"maps"
+	"reflect"
 )
 
 // Trail is one changed record captured within an audit.
@@ -121,8 +122,13 @@ func (a *Audit) AddSingleTrail(table string, id any, before, after any, tag, add
 
 // AddRelationalTrail stores before/after as-is, no diffing — for relation
 // sync/attach/detach where the whole set matters, not per-field changes.
+// No trail is added when both sides hold the same data. Order counts: the
+// same set in a different order is recorded as a change.
 // tag/additional are optional, pass nil when not needed.
 func (a *Audit) AddRelationalTrail(table string, before, after any, tag, additional map[string]any) *Audit {
+	if reflect.DeepEqual(normalize(before), normalize(after)) {
+		return a
+	}
 	a.trails = append(a.trails, Trail{ObjectTable: table, Before: before, After: after, Tag: tag, Additional: additional})
 	return a
 }
