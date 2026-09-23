@@ -127,10 +127,22 @@ func (a *Audit) AddRelationalTrail(table string, before, after any, tag, additio
 	return a
 }
 
-// Execute persists the audit asynchronously. Call it after your own
-// transaction has committed — this package has no "after commit" hook.
+// Execute persists the audit asynchronously. Inside an AfterCommit scope it
+// is held back until that scope succeeds; outside one it is saved right
+// away, so call it after your own transaction has committed.
 func (a *Audit) Execute(ctx context.Context) {
-	if storer == nil || len(a.trails) == 0 {
+	if len(a.trails) == 0 {
+		return
+	}
+	if p, ok := ctx.Value(ctxKeyPending).(*pending); ok {
+		p.add(a)
+		return
+	}
+	a.dispatch(ctx)
+}
+
+func (a *Audit) dispatch(ctx context.Context) {
+	if storer == nil {
 		return
 	}
 	header, trails := a.header, a.trails

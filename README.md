@@ -109,7 +109,110 @@ audit.Init(ctx, "CREATE_PRODUCT", "create product").
     Execute(ctx)
 ```
 
-`Execute(ctx)` runs the save in a goroutine and does not block. Call it *after* your own transaction has committed — there is no "after commit" hook here, unlike Laravel's queue.
+`Execute(ctx)` runs the save in a goroutine and does not block.
+
+## Auditing inside a transaction — `AfterCommit`
+
+The equivalent of Laravel's `ShouldDispatchAfterCommit`: an audit written inside a transaction is saved only if that transaction commits.
+
+### The problem it solves
+
+`Execute(ctx)` saves straight away. Called inside a transaction that later rolls back, it leaves an audit for a change that never happened. `AfterCommit` holds those audits back until the transaction's outcome is known.
+
+### How it behaves
+
+`AfterCommit(ctx, fn)` puts a scope into the `ctx` it passes to `fn`. Every `Execute` called with that scoped `ctx` is queued instead of saved. When `fn` returns:
+
+| `fn` result | Queued audits |
+|---|---|
+| returns `nil` (committed) | saved |
+| returns an error (rolled back, or `COMMIT` itself failed) | dropped |
+| panics | dropped, panic propagates |
+
+`Execute` called with a `ctx` that has no scope saves immediately, exactly as before, so existing code keeps working unchanged.
+
+It never touches your database: it only checks whether `fn` returned an error. That is why it works with GORM, `database/sql`, sqlx or anything else, and why the package has no ORM dependency.
+
+### Recommended setup: one transaction helper per app
+
+Laravel can do this globally because `DB::transaction()` is a single global that tracks the transaction level. Go has no such global — only the `ctx` you pass around — so the scope has to live in `ctx`, and the place that opens transactions has to create it.
+
+Put `AfterCommit` in **the one helper every transaction in your app goes through**, and hand the scoped `ctx` to the callback:
+
+```go
+// GORM
+func Transaction(ctx context.Context, db *gorm.DB, fn func(ctx context.Context, tx *gorm.DB) error) error {
+    return audit.AfterCommit(ctx, func(ctx context.Context) error {
+        return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+            return fn(ctx, tx)
+        })
+    })
+}
+```
+
+```go
+// database/sql (sqlx is the same shape)
+func Transaction(ctx context.Context, db *sql.DB, fn func(ctx context.Context, tx *sql.Tx) error) error {
+    return audit.AfterCommit(ctx, func(ctx context.Context) error {
+        tx, err := db.BeginTx(ctx, nil)
+        if err != nil {
+            return err
+        }
+        if err := fn(ctx, tx); err != nil {
+            _ = tx.Rollback()
+            return err
+        }
+        return tx.Commit() // a failed COMMIT is returned, so the audits are dropped
+    })
+}
+```
+
+Then audit wherever the write happens, using the `ctx` the helper gave you:
+
+```go
+err := Transaction(ctx, db, func(ctx context.Context, tx *gorm.DB) error {
+    if err := tx.Create(&product).Error; err != nil {
+        return err
+    }
+    audit.Init(ctx, "CREATE_PRODUCT", "create product").
+        AddSingleTrail("products", product.ID, nil, product, nil, nil).
+        Execute(ctx) // queued, saved after COMMIT
+    return nil
+})
+```
+
+The repository pattern works the same way — pass `ctx` through to the callback:
+
+```go
+func (r *Repository) RunInTransaction(ctx context.Context, fn func(ctx context.Context, tx *Repository) error) error {
+    return Transaction(ctx, r.db, func(ctx context.Context, tx *gorm.DB) error {
+        return fn(ctx, &Repository{db: tx})
+    })
+}
+```
+
+### Rules
+
+1. **Every transaction goes through the helper.** A bare `db.Transaction(...)` has no scope, so an `Execute` inside it saves immediately.
+2. **Inside the callback, use the `ctx` it receives — never the outer one.** This is the only real trap. The outer `ctx` has no scope, so `Execute(outerCtx)` saves before the commit, and nothing warns you. Shadowing the name (`func(ctx context.Context, ...)`) makes the outer one unreachable, which is why the examples do it.
+3. **Return the transaction's error from `fn`.** Swallowing it (`_ = db.Transaction(...); return nil`) tells `AfterCommit` the commit succeeded.
+4. **Outside any transaction, just call `Execute`** after your write. No scope needed.
+
+### Nesting
+
+Scopes nest like savepoints, so a helper that calls another helper behaves correctly:
+
+- An inner scope that fails drops only its own audits; the outer scope's audits are unaffected.
+- An inner scope that succeeds hands its audits to the outer scope instead of saving them.
+- Only the outermost scope saves, so an outer rollback drops everything, including audits from inner scopes that succeeded.
+
+### Don't scope per HTTP request
+
+Wrapping `AfterCommit` around a whole request in middleware looks attractive — zero changes at call sites — but "the request succeeded" is not "the transaction committed". A handler that commits and then fails on a later step (a follow-up read errors, response is 500) would drop audits for data that *was* saved. Scope the transaction, not the request.
+
+### What it does not do
+
+Saving still happens in a goroutine, not a durable queue. An audit in flight when the process exits is lost, and a failed save is not retried. `AfterCommit` fixes *when* audits are saved, not whether they survive a crash.
 
 ## GORM `Storer` implementation
 
@@ -306,3 +409,4 @@ audit.Configure(auditpkg.NewGormStorer(db), "MyApp")
 - No automatic request-body capture (unlike laravel-audit's `user_request` column) — pass what you need via `Additional`.
 - No GIN index on the `jsonb` columns — add one (`CREATE INDEX ... USING gin (tag)`) only if you actually query by field *inside* tag/additional/before/after, not preemptively.
 - `created_at` uses a plain B-tree index — fine at normal volume. If this table grows into the hundreds of millions of append-only rows, switch it to a BRIN index (`USING brin`) — much smaller and just as fast for a naturally time-ordered table, or partition by month.
+- Audits are saved in a goroutine, not a durable queue — one still in flight when the process exits is lost, and a failed save is not retried.
