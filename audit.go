@@ -146,9 +146,9 @@ func (a *Audit) dispatch(ctx context.Context) {
 		return
 	}
 	header, trails := a.header, a.trails
-	go func() {
+	save(func() {
 		if err := storer.Save(context.WithoutCancel(ctx), header, trails); err != nil {
 			log.Printf("audit: save failed: %v", err)
 		}
-	}()
+	})
 }

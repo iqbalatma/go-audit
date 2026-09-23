@@ -212,7 +212,26 @@ Wrapping `AfterCommit` around a whole request in middleware looks attractive —
 
 ### What it does not do
 
-Saving still happens in a goroutine, not a durable queue. An audit in flight when the process exits is lost, and a failed save is not retried. `AfterCommit` fixes *when* audits are saved, not whether they survive a crash.
+Saving still happens in a goroutine, not a durable queue. `AfterCommit` fixes *when* audits are saved, not whether they survive the process dying — see `Wait` below for shutdown.
+
+## Graceful shutdown — `Wait`
+
+`Execute` saves in a goroutine, so a process that exits while a save is running loses that audit. `Wait(ctx)` blocks until every save already started has finished, or `ctx` is done:
+
+```go
+// on SIGTERM
+srv.Shutdown(ctx)       // 1. stop accepting requests, drain in-flight ones
+scheduler.Stop()        // 2. stop anything else that can call Execute
+if err := audit.Wait(ctx); err != nil {
+    log.Printf("%v", err) // 3. "audit: 2 save(s) still in flight: context deadline exceeded"
+}
+db.Close()              // 4. only now close what the storer writes to
+```
+
+- **Order matters.** Everything that can `Execute` must be stopped first, or audits started during `Wait` may still be running when it returns. The database must still be open, or the drained saves just fail.
+- **Give it a deadline** shorter than your orchestrator's kill timeout (Docker's default is 10s before `SIGKILL`). On timeout it returns `ctx`'s error with the count of saves that were lost.
+- **It only helps a graceful stop.** `SIGKILL`, OOM kill, a crash or power loss still lose in-flight audits. Only writing the audit inside the business transaction, or through a durable queue, survives those.
+- **It is useless if your app does not handle `SIGTERM`.** Go's default is to exit immediately, so `Wait` never runs. The app needs signal handling and `http.Server.Shutdown` (gin's `router.Run` has no shutdown hook).
 
 ## GORM `Storer` implementation
 
@@ -409,4 +428,4 @@ audit.Configure(auditpkg.NewGormStorer(db), "MyApp")
 - No automatic request-body capture (unlike laravel-audit's `user_request` column) — pass what you need via `Additional`.
 - No GIN index on the `jsonb` columns — add one (`CREATE INDEX ... USING gin (tag)`) only if you actually query by field *inside* tag/additional/before/after, not preemptively.
 - `created_at` uses a plain B-tree index — fine at normal volume. If this table grows into the hundreds of millions of append-only rows, switch it to a BRIN index (`USING brin`) — much smaller and just as fast for a naturally time-ordered table, or partition by month.
-- Audits are saved in a goroutine, not a durable queue — one still in flight when the process exits is lost, and a failed save is not retried.
+- Audits are saved in a goroutine, not a durable queue — a failed save is not retried, and one in flight when the process is killed (not gracefully stopped, see `Wait`) is lost.
