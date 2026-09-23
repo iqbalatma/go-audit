@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync/atomic"
 	"time"
 )
@@ -16,6 +17,13 @@ func save(fn func()) {
 	inFlight.Add(1)
 	go func() {
 		defer inFlight.Add(-1)
+		// An unrecovered panic in any goroutine kills the whole process — a
+		// bug in the Storer must not take the application down with it.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("audit: save panicked: %v", r)
+			}
+		}()
 		fn()
 	}()
 }

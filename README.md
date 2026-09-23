@@ -125,6 +125,10 @@ How before/after are compared:
 - A changed nested object or array is stored whole, not diffed inside.
 - `AddSingleTrail` with nothing changed, and `AddRelationalTrail` with both sides equal, add no trail. An audit with no trails is not saved at all.
 - `AddRelationalTrail` compares in order: the same set in a different order counts as a change. Sort both sides first if order means nothing.
+- A trail is a **snapshot**: before/after are copied when the trail is added, and the whole audit again when `Execute` is called. Mutating the struct you passed, or calling `SetTag` on the builder afterwards, does not change what gets saved.
+- A typed nil pointer (`(*Product)(nil)`) counts as nil, so it reads as a create/delete like a plain `nil`.
+- A value that cannot be JSON-encoded (a `chan` or `func` field, a cycle, a failing `MarshalJSON`) is stored as-is with a log line, rather than treated as "nothing changed" — which would have dropped the audit silently.
+- A panic inside your `Storer.Save` is recovered and logged. It loses that audit but never takes the process down.
 
 ### Client IP
 
@@ -226,6 +230,7 @@ func (r *Repository) RunInTransaction(ctx context.Context, fn func(ctx context.C
 2. **Inside the callback, use the `ctx` it receives — never the outer one.** This is the only real trap. The outer `ctx` has no scope, so `Execute(outerCtx)` saves before the commit, and nothing warns you. Shadowing the name (`func(ctx context.Context, ...)`) makes the outer one unreachable, which is why the examples do it.
 3. **Return the transaction's error from `fn`.** Swallowing it (`_ = db.Transaction(...); return nil`) tells `AfterCommit` the commit succeeded.
 4. **Outside any transaction, just call `Execute`** after your write. No scope needed.
+5. **Don't `Execute` from a goroutine that outlives `fn`.** Its audit joins a queue that was already dispatched (or dropped) and is lost without a trace. Finish all `Execute` calls before `fn` returns.
 
 ### Nesting
 

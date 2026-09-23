@@ -11,28 +11,22 @@ import (
 // a float64, a time.Time and its string. UseNumber keeps numbers as
 // json.Number, so int64 values above 2^53 don't lose precision; json.Number
 // marshals back to a plain JSON number, so storage is unaffected.
-func normalize(v any) any {
+//
+// The result shares no memory with v, which is what makes a trail a snapshot:
+// the caller can keep mutating the struct it passed in. A typed nil pointer
+// comes out as a plain nil.
+func normalize(v any) (any, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		return v
+		return nil, err
 	}
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	var out any
 	if err := d.Decode(&out); err != nil {
-		return v
+		return nil, err
 	}
-	return out
-}
-
-// toMap normalizes any struct/map into map[string]any; nil for anything
-// that isn't a JSON object.
-func toMap(v any) map[string]any {
-	if v == nil {
-		return nil
-	}
-	m, _ := normalize(v).(map[string]any)
-	return m
+	return out, nil
 }
 
 // diffMaps returns only the keys whose values differ between before and after.

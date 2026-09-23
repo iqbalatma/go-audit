@@ -2,9 +2,11 @@ package audit
 
 import (
 	"context"
+	"errors"
 	"log"
 	"maps"
 	"reflect"
+	"slices"
 )
 
 // Trail is one changed record captured within an audit.
@@ -104,47 +106,94 @@ func (a *Audit) SetAdditional(additional map[string]any) *Audit {
 
 // AddSingleTrail diffs before/after and appends only the changed fields.
 // Pass nil for before on create, nil for after on delete — the full value is
-// stored as-is in that case, no trail added when there is no actual change.
+// stored in that case, no trail added when there is no actual change.
+// Both sides are copied on the way in, so mutating them afterwards does not
+// change what gets saved.
 // tag/additional are optional, pass nil when not needed.
 func (a *Audit) AddSingleTrail(table string, id any, before, after any, tag, additional map[string]any) *Audit {
-	if before == nil || after == nil {
-		a.trails = append(a.trails, Trail{ObjectTable: table, ObjectID: id, Before: before, After: after, Tag: tag, Additional: additional})
+	trail := Trail{ObjectTable: table, ObjectID: id, Tag: maps.Clone(tag), Additional: maps.Clone(additional)}
+
+	b, errB := normalize(before)
+	af, errA := normalize(after)
+	if err := errors.Join(errB, errA); err != nil {
+		// Can't compare what can't be encoded — keep the change rather than
+		// treating it as "nothing changed" and silently losing the audit.
+		log.Printf("audit: %s %v: cannot encode before/after, stored as-is: %v", table, id, err)
+		trail.Before, trail.After = before, after
+		a.trails = append(a.trails, trail)
 		return a
 	}
 
-	diffBefore, diffAfter := diffMaps(toMap(before), toMap(after))
-	if len(diffBefore) == 0 && len(diffAfter) == 0 {
-		return a
+	bm, okB := b.(map[string]any)
+	am, okA := af.(map[string]any)
+	switch {
+	case b == nil || af == nil, !okB || !okA:
+		// create, delete, or something that isn't a single record: store whole.
+		if reflect.DeepEqual(b, af) {
+			return a
+		}
+		trail.Before, trail.After = b, af
+	default:
+		diffBefore, diffAfter := diffMaps(bm, am)
+		if len(diffBefore) == 0 && len(diffAfter) == 0 {
+			return a
+		}
+		trail.Before, trail.After = diffBefore, diffAfter
 	}
-	a.trails = append(a.trails, Trail{ObjectTable: table, ObjectID: id, Before: diffBefore, After: diffAfter, Tag: tag, Additional: additional})
+	a.trails = append(a.trails, trail)
 	return a
 }
 
-// AddRelationalTrail stores before/after as-is, no diffing — for relation
+// AddRelationalTrail stores before/after whole, no diffing — for relation
 // sync/attach/detach where the whole set matters, not per-field changes.
 // No trail is added when both sides hold the same data. Order counts: the
-// same set in a different order is recorded as a change.
+// same set in a different order is recorded as a change. Both sides are
+// copied on the way in, like AddSingleTrail.
 // tag/additional are optional, pass nil when not needed.
 func (a *Audit) AddRelationalTrail(table string, before, after any, tag, additional map[string]any) *Audit {
-	if reflect.DeepEqual(normalize(before), normalize(after)) {
+	trail := Trail{ObjectTable: table, Tag: maps.Clone(tag), Additional: maps.Clone(additional)}
+
+	b, errB := normalize(before)
+	af, errA := normalize(after)
+	if err := errors.Join(errB, errA); err != nil {
+		log.Printf("audit: %s: cannot encode before/after, stored as-is: %v", table, err)
+		trail.Before, trail.After = before, after
+		a.trails = append(a.trails, trail)
 		return a
 	}
-	a.trails = append(a.trails, Trail{ObjectTable: table, Before: before, After: after, Tag: tag, Additional: additional})
+	if reflect.DeepEqual(b, af) {
+		return a
+	}
+	trail.Before, trail.After = b, af
+	a.trails = append(a.trails, trail)
 	return a
 }
 
 // Execute persists the audit asynchronously. Inside an AfterCommit scope it
 // is held back until that scope succeeds; outside one it is saved right
 // away, so call it after your own transaction has committed.
+//
+// What gets saved is a snapshot taken here: changing the builder afterwards
+// (SetTag, another trail) affects neither this save nor a later Execute's.
 func (a *Audit) Execute(ctx context.Context) {
 	if len(a.trails) == 0 {
 		return
 	}
+	snap := a.snapshot()
 	if p, ok := ctx.Value(ctxKeyPending).(*pending); ok {
-		p.add(a)
+		p.add(snap)
 		return
 	}
-	a.dispatch(ctx)
+	snap.dispatch(ctx)
+}
+
+// snapshot copies everything the builder can still change in place. Trail
+// Before/After are already private copies (see normalize); the maps are not.
+func (a *Audit) snapshot() *Audit {
+	s := &Audit{header: a.header, trails: slices.Clone(a.trails)}
+	s.header.Tag = maps.Clone(a.header.Tag)
+	s.header.Additional = maps.Clone(a.header.Additional)
+	return s
 }
 
 func (a *Audit) dispatch(ctx context.Context) {
