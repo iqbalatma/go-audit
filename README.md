@@ -116,7 +116,7 @@ audit.Init(ctx, "CREATE_PRODUCT", "create product").
     Execute(ctx)
 ```
 
-`Execute(ctx)` runs the save in a goroutine and does not block.
+`Execute(ctx)` runs the save in a goroutine and does not block. When an audit must never be lost, use `Save(ctx)` inside your transaction instead — see [Saving inside the transaction](#saving-inside-the-transaction--save).
 
 How before/after are compared:
 
@@ -246,7 +246,7 @@ Wrapping `AfterCommit` around a whole request in middleware looks attractive —
 
 ### What it does not do
 
-Saving still happens in a goroutine, not a durable queue. `AfterCommit` fixes *when* audits are saved, not whether they survive the process dying — see `Wait` below for shutdown.
+Saving still happens in a goroutine, not a durable queue. `AfterCommit` fixes *when* audits are saved, not whether they survive the process dying — see `Wait` below for shutdown, or `Save` for audits that must never be lost.
 
 ## Graceful shutdown — `Wait`
 
@@ -266,6 +266,52 @@ db.Close()              // 4. only now close what the storer writes to
 - **Give it a deadline** shorter than your orchestrator's kill timeout (Docker's default is 10s before `SIGKILL`). On timeout it returns `ctx`'s error with the count of saves that were lost.
 - **It only helps a graceful stop.** `SIGKILL`, OOM kill, a crash or power loss still lose in-flight audits. Only writing the audit inside the business transaction, or through a durable queue, survives those.
 - **It is useless if your app does not handle `SIGTERM`.** Go's default is to exit immediately, so `Wait` never runs. The app needs signal handling and `http.Server.Shutdown` (gin's `router.Run` has no shutdown hook).
+
+## Saving inside the transaction — `Save`
+
+`Execute` is fire-and-forget: fast, but an audit can be lost if the process dies between your `COMMIT` and the background save, and a failed save is only logged. `Wait` covers a graceful stop, nothing covers `SIGKILL`, OOM or power loss.
+
+When that's not acceptable (medical records, finance, compliance), use `Save(ctx) error`. It writes synchronously and returns the storer's error. Call it **inside** the business transaction and return its error, so the change and its audit commit together or not at all:
+
+```go
+err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+    if err := tx.Save(&product).Error; err != nil {
+        return err
+    }
+    return audit.Init(ctx, "UPDATE_PRODUCT", "update product").
+        AddSingleTrail("products", product.ID, before, product, nil, nil).
+        Save(audit.WithTx(ctx, tx)) // your helper, see below
+})
+```
+
+Your `Storer` has to write on **the caller's transaction**, not open its own connection — otherwise the audit commits separately and the guarantee is gone. `go-audit` has no opinion on storage, so carrying the transaction is your storer's job; the usual way is through `ctx`:
+
+```go
+type txKey struct{}
+
+func WithTx(ctx context.Context, tx *gorm.DB) context.Context {
+    return context.WithValue(ctx, txKey{}, tx)
+}
+
+func (s *GormStorer) Save(ctx context.Context, h goaudit.Header, trails []goaudit.Trail) error {
+    db := s.db
+    if tx, ok := ctx.Value(txKey{}).(*gorm.DB); ok {
+        db = tx // GORM's Transaction below becomes a SAVEPOINT on it
+    }
+    return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+        // ... same inserts as the storer below ...
+    })
+}
+```
+
+How it differs from `Execute`:
+
+- **Blocking and returns the error.** A failed audit fails your transaction — that is the point: no audit, no change.
+- **Ignores `AfterCommit` scopes.** It is meant to run before the commit, so queuing it for after would defeat it.
+- **No goroutine**, so `Wait` has nothing to drain and a storer panic is *not* recovered — it propagates, and your transaction rolls back.
+- **`ErrNotConfigured`** when `Configure` was never called (`Execute` stays silent there).
+- An audit with no trails is still a no-op returning `nil`.
+- Anything done after a successful save that must not happen on rollback — pushing to a live feed, a webhook — belongs after the commit, not in the storer.
 
 ## GORM `Storer` implementation
 
@@ -462,4 +508,4 @@ audit.Configure(auditpkg.NewGormStorer(db), "MyApp")
 - No automatic request-body capture (unlike laravel-audit's `user_request` column) — pass what you need via `Additional`.
 - No GIN index on the `jsonb` columns — add one (`CREATE INDEX ... USING gin (tag)`) only if you actually query by field *inside* tag/additional/before/after, not preemptively.
 - `created_at` uses a plain B-tree index — fine at normal volume. If this table grows into the hundreds of millions of append-only rows, switch it to a BRIN index (`USING brin`) — much smaller and just as fast for a naturally time-ordered table, or partition by month.
-- Audits are saved in a goroutine, not a durable queue — a failed save is not retried, and one in flight when the process is killed (not gracefully stopped, see `Wait`) is lost.
+- `Execute` saves in a goroutine, not a durable queue — a failed save is not retried, and one in flight when the process is killed (not gracefully stopped, see `Wait`) is lost. Use `Save` inside the transaction when that matters.

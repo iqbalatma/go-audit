@@ -187,6 +187,32 @@ func (a *Audit) Execute(ctx context.Context) {
 	snap.dispatch(ctx)
 }
 
+// ErrNotConfigured is returned by Save when Configure was never called.
+// Execute stays silent in that case; Save can't, since its caller is relying
+// on the audit being written.
+var ErrNotConfigured = errors.New("audit: no storer configured, call Configure first")
+
+// Save persists the audit synchronously and returns the storer's error.
+//
+// Use it when an audit must never be lost: call it inside the business
+// transaction, with a ctx your Storer reads the transaction from, and return
+// its error so a failed audit rolls the change back. Audit and change then
+// commit together or not at all — a crash can lose neither.
+//
+// Unlike Execute it ignores AfterCommit scopes (it is meant to run before the
+// commit) and runs no goroutine, so Wait has nothing to drain for it. An audit
+// with no trails is a no-op and returns nil, same as Execute.
+func (a *Audit) Save(ctx context.Context) error {
+	if len(a.trails) == 0 {
+		return nil
+	}
+	if storer == nil {
+		return ErrNotConfigured
+	}
+	snap := a.snapshot()
+	return storer.Save(ctx, snap.header, snap.trails)
+}
+
 // snapshot copies everything the builder can still change in place. Trail
 // Before/After are already private copies (see normalize); the maps are not.
 func (a *Audit) snapshot() *Audit {
